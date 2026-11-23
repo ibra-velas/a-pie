@@ -1,6 +1,10 @@
+import argparse
+from collections import defaultdict
 import json
 import os
+import tempfile
 import time
+import osmium
 import requests
 from dotenv import load_dotenv
 from psycopg2.extras import execute_values
@@ -8,20 +12,31 @@ from sqlalchemy import create_engine
 
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '..', '.env'))
 
-# .strip() guards against trailing newlines pasted into the GitHub secret
-ENGINE = create_engine(os.environ["DATABASE_URL"].strip())
+GEOFABRIK_BASE = "https://download.geofabrik.de"
 
 # Regions to ingest. bbox mirrors api/_regions.js and src/regions.js —
 # keep the three in sync. The purge is scoped per-region by this bbox, so
 # regions must not overlap (Tenerife/Gran Canaria share latitudes but their
 # lon ranges are disjoint: -16.1 vs -15.85 leaves a 0.25° sea gap).
+# Regions sharing the same Geofabrik extract (e.g. Tenerife + Gran Canaria)
+# are processed together in a single PBF download and pass.
 REGIONS = [
-    dict(id="tenerife",     lat_min=27.9,  lat_max=28.6,  lon_min=-16.9,  lon_max=-16.1),
-    dict(id="malaga",       lat_min=36.55, lat_max=36.78, lon_min=-4.58,  lon_max=-4.30),
-    dict(id="gran-canaria", lat_min=27.72, lat_max=28.20, lon_min=-15.85, lon_max=-15.37),
+    dict(
+        id="tenerife",
+        lat_min=27.9, lat_max=28.6, lon_min=-16.9, lon_max=-16.1,
+        pbf_url=f"{GEOFABRIK_BASE}/africa/canary-islands-latest.osm.pbf",
+    ),
+    dict(
+        id="malaga",
+        lat_min=36.55, lat_max=36.78, lon_min=-4.58, lon_max=-4.30,
+        pbf_url=f"{GEOFABRIK_BASE}/europe/spain/andalucia-latest.osm.pbf",
+    ),
+    dict(
+        id="gran-canaria",
+        lat_min=27.72, lat_max=28.20, lon_min=-15.85, lon_max=-15.37,
+        pbf_url=f"{GEOFABRIK_BASE}/africa/canary-islands-latest.osm.pbf",
+    ),
 ]
-
-OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 
 # Subcategories where unnamed OSM elements are junk (e.g. leisure=
 # swimming_pool matches thousands of private backyard pools — public
@@ -95,75 +110,155 @@ OSM_SOURCES = [
     # y eran ~4000 filas que dominaban el tiempo de ingesta
 ]
 
+EXCLUDED_EXTRA_KEYS = {
+    "name", "name:es", "amenity", "leisure", "shop",
+    "tourism", "highway", "addr:street", "addr:city",
+}
 
-def fetch_osm(key: str, value: str, region: dict) -> list[dict] | None:
-    """Returns the element list, or None if Overpass failed after retries.
+# Checked in reverse order so that if an OSM element carries two matching
+# tags (e.g. amenity=restaurant + shop=bakery), the later entry in OSM_SOURCES
+# wins — identical to the previous sequential-upsert precedence.
+SOURCE_PRECEDENCE = list(reversed(OSM_SOURCES))
+TAG_FILTER_PAIRS = [(key, value) for key, value, _, _ in OSM_SOURCES]
 
-    The distinction matters: an empty list is a legitimate "OSM has none"
-    (its stale rows deserve purging), while None means "we don't know" —
-    and the purge must be skipped for that region.
-    """
-    bbox = (f"{region['lat_min']},{region['lon_min']},"
-            f"{region['lat_max']},{region['lon_max']}")
-    query = f"""
-    [out:json][timeout:60];
-    (
-      node["{key}"="{value}"]({bbox});
-      way["{key}"="{value}"]({bbox});
-    );
-    out body center;
-    """
-    headers = {"User-Agent": "AccesibilidadTenerife/1.0"}
+_ENGINE = None
+
+
+def get_engine():
+    global _ENGINE
+    if _ENGINE is None:
+        # .strip() guards against trailing newlines pasted into the GitHub secret
+        _ENGINE = create_engine(os.environ["DATABASE_URL"].strip())
+    return _ENGINE
+
+
+def download_pbf(url: str, dest_path: str) -> None:
+    """Streams a Geofabrik .osm.pbf extract to disk with retries and size check."""
+    headers = {"User-Agent": "AccesibilidadAPie/1.0 (ingesta semanal)"}
+    last_err = None
     for attempt in range(3):
         try:
-            r = requests.post(OVERPASS_URL, data={"data": query}, headers=headers, timeout=90)
-            if r.ok:
-                return r.json().get("elements", [])
-            print(f"  Overpass error {r.status_code} (attempt {attempt+1})")
+            t0 = time.monotonic()
+            with requests.get(url, headers=headers, stream=True, timeout=(30, 120)) as r:
+                r.raise_for_status()
+                expected = int(r.headers.get("Content-Length") or 0)
+                downloaded = 0
+                with open(dest_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+                            downloaded += len(chunk)
+            if expected and downloaded != expected:
+                raise IOError(f"Incomplete download: got {downloaded} of {expected} bytes")
+            mb = downloaded / (1024 * 1024)
+            print(f"  Downloaded {mb:.1f} MB in {time.monotonic() - t0:.1f}s")
+            return
         except Exception as e:
-            print(f"  Request error: {e} (attempt {attempt+1})")
-        time.sleep(10)
+            last_err = e
+            wait = 5 * (3 ** attempt)
+            print(f"  Download error (attempt {attempt + 1}/3): {e}")
+            if attempt < 2:
+                time.sleep(wait)
+    raise RuntimeError(f"Failed to download {url}: {last_err}")
+
+
+def _way_center(way) -> tuple[float, float] | None:
+    """Bounding-box midpoint of valid way nodes (matches Overpass `out center`)."""
+    min_lat = min_lon = float("inf")
+    max_lat = max_lon = float("-inf")
+    found = False
+    for n in way.nodes:
+        if n.location.valid():
+            lat = n.location.lat
+            lon = n.location.lon
+            if lat < min_lat:
+                min_lat = lat
+            if lat > max_lat:
+                max_lat = lat
+            if lon < min_lon:
+                min_lon = lon
+            if lon > max_lon:
+                max_lon = lon
+            found = True
+    if not found:
+        return None
+    return (min_lat + max_lat) / 2.0, (min_lon + max_lon) / 2.0
+
+
+def _match_source(tags: dict) -> tuple[str, str] | None:
+    for key, value, category, subcategory in SOURCE_PRECEDENCE:
+        if tags.get(key) == value:
+            return category, subcategory
     return None
 
 
-def parse_osm(elements: list[dict], category: str, subcategory: str,
-              region: dict) -> list[dict]:
-    rows = []
-    for el in elements:
-        # nodes have lat/lon directly; ways have a "center" object
-        lat = el.get("lat") or (el.get("center") or {}).get("lat")
-        lon = el.get("lon") or (el.get("center") or {}).get("lon")
-        if lat is None or lon is None:
-            continue
-        if not (region["lat_min"] <= lat <= region["lat_max"]):
-            continue
-        if not (region["lon_min"] <= lon <= region["lon_max"]):
+def _match_region(lat: float, lon: float, regions: list[dict]) -> dict | None:
+    for region in regions:
+        if (region["lat_min"] <= lat <= region["lat_max"]
+                and region["lon_min"] <= lon <= region["lon_max"]):
+            return region
+    return None
+
+
+def extract_from_pbf(pbf_path: str, regions: list[dict]) -> dict[str, list[dict]]:
+    """Extracts matching POIs for all given regions in a single streaming pass."""
+    rows_by_region: dict[str, list[dict]] = {r["id"]: [] for r in regions}
+
+    # Filter nodes & ways by exact (key, value) pairs in C++ before touching
+    # Python; .with_locations() still caches untagged way-vertex nodes first.
+    fp = (
+        osmium.FileProcessor(pbf_path, osmium.osm.NODE | osmium.osm.WAY)
+        .with_locations()
+        .with_filter(osmium.filter.TagFilter(*TAG_FILTER_PAIRS))
+    )
+
+    for obj in fp:
+        if obj.is_node():
+            if not obj.location.valid():
+                continue
+            lat, lon = obj.location.lat, obj.location.lon
+            el_type = "node"
+        elif obj.is_way():
+            center = _way_center(obj)
+            if center is None:
+                continue
+            lat, lon = center
+            el_type = "way"
+        else:
             continue
 
-        tags = el.get("tags", {})
+        region = _match_region(lat, lon, regions)
+        if region is None:
+            continue
+
+        tags = {t.k: t.v for t in obj.tags}
+        matched = _match_source(tags)
+        if matched is None:
+            continue
+        category, subcategory = matched
+
         # Keep OSM names verbatim — .title() mangles "McDonald's" → "Mcdonald'S".
         # Only the subcategory fallback (no name in OSM) gets title-cased.
-        name = tags.get("name") or tags.get("name:es")
-        if not name and subcategory in NAME_REQUIRED:
+        raw_name = (tags.get("name") or tags.get("name:es") or "").strip()
+        if not raw_name and subcategory in NAME_REQUIRED:
             continue
-        name = name.strip() if name else subcategory.replace("_", " ").title()
+        name = raw_name if raw_name else subcategory.replace("_", " ").title()
 
-        rows.append({
-            "name":        name,
-            "category":    category,
-            "subcategory": subcategory,
-            "lat":         lat,
-            "lon":         lon,
-            "address":     tags.get("addr:street", ""),
-            "municipality":tags.get("addr:city", "").upper(),
-            "source":      "osm",
-            "source_id":   f"{el['type']}_{el['id']}",
-            "extra":       {k: v for k, v in tags.items()
-                           if k not in ("name", "name:es", "amenity", "leisure",
-                                        "shop", "tourism", "highway",
-                                        "addr:street", "addr:city")},
+        rows_by_region[region["id"]].append({
+            "name":         name,
+            "category":     category,
+            "subcategory":  subcategory,
+            "lat":          lat,
+            "lon":          lon,
+            "address":      tags.get("addr:street", ""),
+            "municipality": tags.get("addr:city", "").upper(),
+            "source":       "osm",
+            "source_id":    f"{el_type}_{obj.id}",
+            "extra":        {k: v for k, v in tags.items()
+                             if k not in EXCLUDED_EXTRA_KEYS},
         })
-    return rows
+
+    return rows_by_region
 
 
 UPSERT_SQL = """
@@ -195,7 +290,7 @@ def upsert(rows: list[dict]):
     payload = [{**row, "extra": json.dumps(row["extra"])} for row in rows]
     # Batched multi-VALUES insert: one round trip per 500 rows instead of
     # one per row — the remote pooler latency dominated ingestion time
-    with ENGINE.begin() as conn:
+    with get_engine().begin() as conn:
         with conn.connection.cursor() as cur:
             execute_values(cur, UPSERT_SQL, payload,
                            template=UPSERT_TEMPLATE, page_size=500)
@@ -205,8 +300,8 @@ def upsert(rows: list[dict]):
 # longer returns go stale. 21 days = 3 missed weekly runs of tolerance.
 PURGE_THRESHOLD = "21 days"
 # If the purge would delete more than this fraction of the table, assume
-# something went wrong upstream (partial Overpass data, broken runs) and
-# abort instead of mass-deleting.
+# something went wrong upstream (partial data, broken runs) and abort
+# instead of mass-deleting.
 PURGE_MAX_FRACTION = 0.20
 
 
@@ -218,7 +313,7 @@ def purge_stale(region: dict):
     in_bbox = ("location && ST_MakeEnvelope("
                "%(lon_min)s, %(lat_min)s, %(lon_max)s, %(lat_max)s, 4326)")
     p = {k: region[k] for k in ("lon_min", "lat_min", "lon_max", "lat_max")}
-    with ENGINE.begin() as conn:
+    with get_engine().begin() as conn:
         with conn.connection.cursor() as cur:
             cur.execute(
                 f"SELECT count(*) FROM resource WHERE source = 'osm' AND {in_bbox}", p)
@@ -240,33 +335,77 @@ def purge_stale(region: dict):
             print(f"Purge [{rid}]: {stale} stale rows deleted (gone from OSM)")
 
 
-def run():
-    for region in REGIONS:
-        rid = region["id"]
-        print(f"=== Region: {rid} ===")
-        region_ok = True
-        for key, value, category, subcategory in OSM_SOURCES:
-            print(f"Fetching OSM {key}={value} [{rid}]...")
-            elements = fetch_osm(key, value, region)
-            if elements is None:
-                # Unknown state for this category — its rows weren't refreshed,
-                # so purging this region now would delete live places
-                region_ok = False
-                print("  FAILED after retries — purge disabled for this region")
-                continue
-            rows = parse_osm(elements, category, subcategory, region)
-            upsert(rows)
-            print(f"  {len(rows)} records upserted")
-            time.sleep(2)  # be polite to Overpass
+def run(region_ids: list[str] | None = None, dry_run: bool = False):
+    t_total = time.monotonic()
+    if region_ids:
+        known = {r["id"] for r in REGIONS}
+        unknown = [rid for rid in region_ids if rid not in known]
+        if unknown:
+            raise SystemExit(f"Unknown region(s): {', '.join(unknown)}. "
+                             f"Valid: {', '.join(sorted(known))}")
+        selected = [r for r in REGIONS if r["id"] in region_ids]
+    else:
+        selected = list(REGIONS)
 
-        # Purge only after the upserts, and only on a complete region run:
-        # even after weeks of broken CI, the first good run refreshes
-        # everything alive before anything gets deleted
-        if region_ok:
-            purge_stale(region)
-        else:
-            print(f"Skipping purge [{rid}]: at least one Overpass fetch failed")
+    # Group regions by PBF URL so shared extracts (e.g. Canarias) are
+    # downloaded and scanned only once.
+    by_pbf: dict[str, list[dict]] = defaultdict(list)
+    for region in selected:
+        by_pbf[region["pbf_url"]].append(region)
+
+    with tempfile.TemporaryDirectory(prefix="apie_pbf_") as tmpdir:
+        for idx, (pbf_url, group_regions) in enumerate(by_pbf.items()):
+            names = ", ".join(r["id"] for r in group_regions)
+            print(f"=== PBF [{names}]: {pbf_url} ===")
+            pbf_path = os.path.join(tmpdir, f"extract_{idx}.osm.pbf")
+            download_pbf(pbf_url, pbf_path)
+
+            t_parse = time.monotonic()
+            rows_by_region = extract_from_pbf(pbf_path, group_regions)
+            print(f"  Parsed PBF in {time.monotonic() - t_parse:.1f}s")
+
+            # Free disk space before downloading the next extract
+            os.remove(pbf_path)
+
+            for region in group_regions:
+                rid = region["id"]
+                rows = rows_by_region[rid]
+                print(f"--- Region: {rid} ({len(rows)} records extracted) ---")
+                if dry_run:
+                    counts: dict[str, int] = defaultdict(int)
+                    for row in rows:
+                        counts[row["category"]] += 1
+                    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+                    print(f"  [dry-run] {summary}")
+                    continue
+
+                if not rows:
+                    print(f"  WARNING [{rid}]: 0 rows extracted — skipping upsert and purge")
+                    continue
+
+                t_db = time.monotonic()
+                upsert(rows)
+                print(f"  {len(rows)} records upserted in {time.monotonic() - t_db:.1f}s")
+                purge_stale(region)
+
+    print(f"=== Done in {time.monotonic() - t_total:.1f}s ===")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Ingest OSM POIs from Geofabrik PBF extracts.")
+    parser.add_argument(
+        "--region",
+        action="append",
+        help="Region ID to ingest (repeatable). Defaults to all regions.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Download and parse PBF extracts without writing to the database.",
+    )
+    args = parser.parse_args()
+    run(region_ids=args.region, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
-    run()
+    main()

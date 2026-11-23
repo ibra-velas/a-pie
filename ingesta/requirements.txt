@@ -2,3 +2,4 @@ requests
 sqlalchemy<2.0
 psycopg2-binary
 python-dotenv
+osmium>=4.0

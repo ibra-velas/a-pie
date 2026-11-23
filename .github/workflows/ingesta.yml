@@ -2,13 +2,24 @@ name: Ingesta semanal OSM
 
 on:
   schedule:
-    - cron: '0 3 * * 1'   # lunes 03:00 UTC
+    - cron: '17 3 * * 1'   # lunes ~03:17 UTC (evita la cola de las :00)
   workflow_dispatch:
+    inputs:
+      region:
+        description: 'Región a ingestar'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - tenerife
+          - malaga
+          - gran-canaria
 
 jobs:
   ingesta:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
@@ -22,4 +33,10 @@ jobs:
       - name: Run ingestion
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: python ingesta/run_ingesta.py
+          REGION: ${{ inputs.region || 'all' }}
+        run: |
+          if [ "$REGION" = "all" ]; then
+            python -u ingesta/run_ingesta.py
+          else
+            python -u ingesta/run_ingesta.py --region "$REGION"
+          fi
