@@ -61,7 +61,7 @@ async function optimize(preset) {
     ],
     options: { g: true },
   }
-  const r = await fetch('https://api.openrouteservice.org/optimization', {
+  const r = await fetch('https://api.heigit.org/vroom/v0', {
     method: 'POST',
     headers: { Authorization: process.env.ORS_KEY, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),

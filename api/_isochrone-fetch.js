@@ -42,7 +42,7 @@ export async function fetchIsochrone(lat, lon, minutes) {
     // Cache lookup failure must never break the request — fall through to ORS
   }
 
-  const r = await fetch('https://api.openrouteservice.org/v2/isochrones/foot-walking', {
+  const r = await fetch('https://api.heigit.org/openrouteservice/v2/isochrones/foot-walking', {
     method: 'POST',
     headers: { Authorization: process.env.ORS_KEY, 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -54,7 +54,11 @@ export async function fetchIsochrone(lat, lon, minutes) {
     }),
   })
 
-  if (!r.ok) throw new Error(`ORS error ${r.status}`)
+  if (!r.ok) {
+    const err = new Error(`ORS error ${r.status}`)
+    err.status = r.status
+    throw err
+  }
   const data = await r.json()
   const polygon = data.features[0].geometry
 
